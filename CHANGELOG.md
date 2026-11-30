@@ -13,6 +13,10 @@
 
 ---
 
+## 1.1.4 (2026-11-30)
+
+- **운영 업데이트 bat 수정**: `remote_update.bat` 의 `python -c "...apply_latest_release_update(restart=True)..."` 폴백이 `if (` 블록 괄호와 충돌해 `'apply_latest_release_update' is not recognized` 가 나던 문제. `apply_release_update.py` 만 호출하고 `ERRORLEVEL` 을 즉시 저장해 성공 후 오탐 실패도 제거.
+
 ## 1.1.3 (2026-11-30)
 
 - **DEFAULT_SETTINGS 동기화**: 현재 `settings.json` 운용값으로 `core/defaults.py` 갱신(예: `order_after_close_enabled=false`, Track B 슬롯 10, Type A RSI 하한 58 등).

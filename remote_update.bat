@@ -32,24 +32,35 @@ if exist "%OP%\python\python.exe" set "PY=%OP%\python\python.exe"
 if not defined PY if exist "%OP%\.venv\Scripts\python.exe" set "PY=%OP%\.venv\Scripts\python.exe"
 if not defined PY (
   where py >nul 2>&1
-  if not errorlevel 1 set "PY=py -3"
+  if not errorlevel 1 (
+    for /f "delims=" %%i in ('py -3 -c "import sys; print(sys.executable)" 2^>nul') do set "PY=%%i"
+  )
 )
 if not defined PY (
   where python >nul 2>&1
-  if not errorlevel 1 set "PY=python"
+  if not errorlevel 1 (
+    for /f "delims=" %%i in ('python -c "import sys; print(sys.executable)" 2^>nul') do set "PY=%%i"
+  )
 )
 if not defined PY (
   call :fail "Python 없음 — %OP%\python 또는 .venv 또는 py/python PATH"
   exit /b 1
 )
+call :log "Python: !PY!"
 
-if exist "%OP%\apply_release_update.py" (
-  %PY% -u "%OP%\apply_release_update.py" >> "%LOG%" 2>&1
-) else (
-  %PY% -u -c "from core.app_updater import apply_latest_release_update; import sys; ok,m=apply_latest_release_update(restart=True); print(m); sys.exit(0 if ok else 1)" >> "%LOG%" 2>&1
+if not exist "%OP%\apply_release_update.py" (
+  call :fail "apply_release_update.py 없음 — 운영 패키지가 불완전합니다"
+  exit /b 1
 )
-if errorlevel 1 (
-  call :fail "Release 업데이트 실패 — %LOG% 확인"
+
+REM NOTE: if ^(^) 블록 안에서 python -c "...(restart=True)..." 를 쓰면
+REM 배치가 괄호를 블록 종료로 오인해 'apply_latest_release_update' 명령을
+REM 찾으려다 실패한다. 항상 apply_release_update.py 만 호출한다.
+REM 또한 블록 종료 후 errorlevel 이 오염될 수 있어 ERRORLEVEL 을 즉시 저장한다.
+"!PY!" -u "%OP%\apply_release_update.py" >> "%LOG%" 2>&1
+set "EC=!ERRORLEVEL!"
+if not "!EC!"=="0" (
+  call :fail "Release 업데이트 실패 ^(exit=!EC!^) — %LOG% 확인"
   exit /b 1
 )
 
