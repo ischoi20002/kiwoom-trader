@@ -13,6 +13,18 @@
 
 ---
 
+## 1.1.3 (2026-11-30)
+
+- **DEFAULT_SETTINGS 동기화**: 현재 `settings.json` 운용값으로 `core/defaults.py` 갱신(예: `order_after_close_enabled=false`, Track B 슬롯 10, Type A RSI 하한 58 등).
+
+## 1.1.2 (2026-11-30)
+
+- **레짐/선정 속도**: 키움 초당 1회 제한으로 유니버스 동기 `ka11081` 이 수분~십 분 걸리던 문제 — 실시간은 다시 **FDR 병렬 + 정규장 캐시 오버레이**. `ka11081` 은 백그라운드 프리패치·캐시 채우기에만 사용(ka10080 다페이지 집계 대체).
+
+## 1.1.1 (2026-11-30)
+
+- **정규장 일봉 `ka11081` 클라이언트**: `core/kiwoom_daily_bars.py` 에 정규장 일봉 API 지원 추가.
+
 ## 1.1.0 (2026-11-27)
 
 - **운영 Setup.exe (포터블 Python)**: `tools/build_portable_runtime.py`(빌드 PC Python 3.12 트리 복사+requirements) + Inno Setup(`tools/installer/k_trader.iss`, `tools/build_installer.py`)으로 Python·의존성 포함 설치본 생성. 신규 PC에 시스템 Python 불필요.

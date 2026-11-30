@@ -17,7 +17,6 @@ from data_manager.krx_regular_daily import (
     SOURCE_KIWOOM,
     SOURCE_M15,
     apply_regular_session_overlay,
-    ensure_kiwoom_regular,
     regular_daily_overlay_enabled,
 )
 from strategy.box_reversion_selector import (
@@ -60,8 +59,8 @@ def select_monitoring_targets(
 
     selection_ohlcv_source:
         - api_only (기본): 실시간 선정 시 trading_data.db 일봉 미사용.
-          ``kiwoom_access_token`` 이 있으면 키움 REST ``ka10081`` 일봉,
-          없으면 FDR **6자리 종목코드** 직접 조회(시작·종료일 명시).
+          애프터 정책 OFF → FDR 병렬 + 정규장 캐시 오버레이(유니버스 동기 ``ka11081`` 금지).
+          애프터 ON + 토큰 → ``ka10081``, 토큰 없으면 FDR.
           (``KRX:`` 접두사 경로는 KRX 포털 정책 변경으로 400/LOGOUT 이 잦아 사용하지 않음)
         - db_then_api: 실시간 선정 시 DB 일봉 우선 + 미갱신이면 SelectionDbStaleError.
           단, bars_1d 가 완전히 비어 있으면 신선도 검사만 생략하고 종목별로 DB→FDR 순으로 채움.
@@ -93,14 +92,29 @@ def select_monitoring_targets(
         "fdr",
     )
     _kiwoom_tok = (kiwoom_access_token or "").strip()
+    # 애프터 OFF → 정규장 캐시 오버레이(동기 ka11081 유니버스 조회 금지: 초당 1회)
+    _want_regular_daily = bool(regular_daily_overlay_enabled(settings))
+    # 애프터 OFF 실시간은 FDR(병렬) 사용. ka10081 은 애프터 ON + 토큰일 때만.
+    _use_kiwoom_daily_live = bool(
+        target_date is None
+        and api_only_live
+        and _kiwoom_tok
+        and not _want_regular_daily
+    )
     if target_date is None and api_only_live:
-        if _kiwoom_tok:
+        if _want_regular_daily:
+            logger_callback(
+                "[Select] 실시간 일봉: FDR + 정규장 캐시 오버레이 "
+                "(장마감 후 주문 OFF, ka11081 은 백그라운드 프리패치)"
+            )
+        elif _use_kiwoom_daily_live:
             logger_callback(
                 "[Select] 실시간 일봉: 키움 REST ka10081 (trading_data.db 미사용)"
             )
         else:
             logger_callback(
-                "[Select] 실시간 일봉: FDR 일봉(종목코드 직접, 토큰 없음, trading_data.db 미사용)"
+                "[Select] 실시간 일봉: FDR 일봉(종목코드 직접, 토큰 없음, "
+                "trading_data.db 미사용)"
             )
     elif target_date is None and db_only_no_fdr:
         logger_callback(
@@ -309,27 +323,15 @@ def select_monitoring_targets(
     use_dm_daily = bool(
         data_manager is not None and (target_date is not None or not api_only_live)
     )
-    # 정규장 일봉 기준값: 실시간은 키움 15분봉(캐시), DB 일봉 경로는 백테와 같은 로컬 15분봉
+    # 정규장 일봉 기준값: DB/백테=로컬 15분봉, 실시간=키움 정규장 캐시(백그라운드 채움)
+    # 동기 ensure_kiwoom_regular 호출 금지(초당 1회 × 유니버스 = 수분 지연).
     regular_source = SOURCE_M15 if use_dm_daily else SOURCE_KIWOOM
-    if regular_source == SOURCE_KIWOOM and regular_daily_overlay_enabled(settings):
-        try:
-            ensure_kiwoom_regular(
-                df_top["Code"].astype(str).str.zfill(6).tolist(),
-                data_manager=data_manager,
-                log=logger_callback,
-                progress_every=50,
-            )
-        except Exception as e:
-            try:
-                logger_callback(f"⚠️ [선정] 정규장 일봉(키움) 확보 실패 — 원본 일봉 사용: {e}")
-            except Exception:
-                pass
 
     def process_code(row):
         code, name = str(row['Code']).zfill(6), row['Name']
         status = {"total": 1, "data": 0, "value": 0, "trend": 0, "rsi": 0, "vol": 0}
         try:
-            # 2. 데이터 확보 (DB 우선 -> FDR 폴백) — 실시간 api_only 는 FDR만
+            # 2. 데이터 확보 (DB 우선 -> FDR 폴백) — 실시간 api_only 는 API/FDR
             df = None
             if use_dm_daily:
                 try:
@@ -353,7 +355,7 @@ def select_monitoring_targets(
             if df is None or len(df) < 50:
                 if db_only_no_fdr:
                     return None, status
-                # 실시간 api_only: 키움 ka10081(토큰 있을 때) → 없으면 FDR
+                # 실시간 api_only: 애프터 ON+토큰 → ka10081, 그 외(애프터 OFF 포함) → FDR
                 try:
                     if target_date:
                         end_anchor = target_date
@@ -376,9 +378,12 @@ def select_monitoring_targets(
                     start_s = (
                         datetime.now() - timedelta(days=_lb_live)
                     ).strftime('%Y-%m-%d')
-                if _kiwoom_tok:
+                if _use_kiwoom_daily_live:
                     try:
-                        from core.kiwoom_daily_bars import fetch_kiwoom_daily_ohlcv_dataframe
+                        from core.kiwoom_daily_bars import (
+                            API_ID_DAILY,
+                            fetch_kiwoom_daily_ohlcv_dataframe,
+                        )
 
                         try:
                             upd_tp = str(
@@ -405,6 +410,7 @@ def select_monitoring_targets(
                             max_429_retries_per_page=int(
                                 settings.get("kiwoom_daily_max_429_retries_per_page", 8)
                             ),
+                            api_id=API_ID_DAILY,
                             logger_callback=logger_callback,
                         )
                     except Exception as _k_err:
@@ -464,15 +470,16 @@ def select_monitoring_targets(
             # 컬럼명 표준화
             df.columns = [str(c).lower() for c in df.columns]
             if 'time' in df.columns: df.rename(columns={'time': 'datetime'}, inplace=True)
-            # 애프터 정책 OFF → 애프터 시행일 이후 고가·저가·종가를 정규장 기준으로 (DB·키움·FDR 공통)
-            df = apply_regular_session_overlay(
-                df,
-                settings,
-                code=code,
-                data_manager=data_manager,
-                source=regular_source,
-                log=logger_callback,
-            )
+            # 애프터 정책 OFF → 캐시된 정규장 일봉으로 고·저·종 덧씌움
+            if _want_regular_daily:
+                df = apply_regular_session_overlay(
+                    df,
+                    settings,
+                    code=code,
+                    data_manager=data_manager,
+                    source=regular_source,
+                    log=logger_callback,
+                )
             
             status["data"] = 1
             
@@ -592,12 +599,12 @@ def select_monitoring_targets(
         except Exception:
             return None, status
 
-    # 병렬 분석 (키움 실시간 일봉은 API 제한 완화를 위해 기본 스레드 수를 낮춤)
+    # 병렬 분석 (키움 ka10081 경로만 API 제한 때문에 워커 축소)
     try:
-        default_workers = 2 if (api_only_live and bool(_kiwoom_tok) and target_date is None) else 10
+        default_workers = 2 if _use_kiwoom_daily_live else 10
         max_workers = int(settings.get("selection_max_workers", default_workers))
     except Exception:
-        max_workers = 2 if (api_only_live and bool(_kiwoom_tok) and target_date is None) else 10
+        max_workers = 2 if _use_kiwoom_daily_live else 10
     if max_workers < 1:
         max_workers = 1
     with ThreadPoolExecutor(max_workers=max_workers) as executor:

@@ -8,13 +8,16 @@
     정책이 OFF(장마감 후 주문 금지)면 15분봉에서 애프터를 빼는 것과 맞추어 일봉도
     정규장 기준을 쓴다.
 
+실시간 선정·레짐(애프터 OFF):
+    FDR 병렬 조회 + 본 캐시 오버레이. 유니버스 전체에 ``ka11081`` 을 동기 호출하지 않는다
+    (초당 1회 제한). ``ensure_kiwoom_regular`` / 백그라운드 프리패치가 ``ka11081`` 로 캐시를 채운다.
+
 구성:
     - 정규장 기준값 소스 (``source``):
         * ``"m15"`` (백테스트·과거일 선정): 로컬 ``bars_15m`` 의 정규장 봉(종가 단일가 라벨까지)을
           일별 집계. 하베스팅이 일봉·15분봉을 함께 갱신하므로 별도 조회가 필요 없다.
-        * ``"kiwoom"`` (실시간 선정·레짐): 키움 ka10080(15분봉)을 직접 조회해 같은 방식으로 집계하고
-          ``bars_1d_regular_kiwoom`` 에 캐시한다. 하베스팅 테이블과 섞지 않으며, 종목별로
-          마지막 확보일 이후만 다시 받는다(1페이지 ≈ 21거래일). ``RETENTION_DAYS`` 초과분은 삭제.
+        * ``"kiwoom"`` (실시간 오버레이): ``ka11081`` 정규장 일봉을 ``bars_1d_regular_kiwoom`` 에
+          캐시(증분). 레거시/테스트는 ``page_fetcher``(ka10080 집계) 주입 가능.
       ``bars_1d`` 원본(네이버)은 건드리지 않는다(30일 겹침 수정주가 검증과 무관).
     - 읽는 시점에 수정 비율 = (원본 일봉 시가) / (기준값 시가) 를 구해
       고가·저가·종가 = 기준값 × 비율. 시가는 09:00 확정이라 애프터 영향이 없으므로
@@ -318,6 +321,11 @@ def register_kiwoom_token_provider(provider: Optional[TokenProvider]) -> None:
     _token_provider = provider
 
 
+def resolve_kiwoom_access_token(log: LogFn = None) -> Optional[str]:
+    """등록된 공급자 또는 AuthManager 폴백으로 키움 액세스 토큰을 얻는다."""
+    return _get_token(log)
+
+
 def _get_token(log: LogFn = None) -> Optional[str]:
     """등록된 공급자 → 없으면 현재 서버 모드(모의/실전) 기준 AuthManager 로 발급."""
     global _fallback_auth
@@ -424,28 +432,79 @@ def fetch_kiwoom_regular_daily(
     until: str,
     *,
     token: str,
-    page_fetcher: PageFetcher,
+    page_fetcher: Optional[PageFetcher] = None,
     max_pages: int = KIWOOM_MAX_PAGES,
 ) -> Optional[pd.DataFrame]:
     """
-    키움 15분봉을 최신부터 ``since`` 이전까지 거슬러 받아 [since, until] 정규장 일봉을 만든다.
+    [since, until] 정규장 일봉 OHLC.
+
+    기본: ``ka11081`` 직접 조회. ``page_fetcher`` 가 있으면 레거시 ka10080 집계
+    (단위 테스트·폴백).
 
     Returns:
         ``date, open, high, low, close`` (거래 없는 날은 행 없음). 조회 실패 시 None.
     """
-    rows_all: List[Any] = []
-    nk = ""
-    for _ in range(max(1, int(max_pages))):
-        rows, nk_out = page_fetcher(code, token, nk)
-        if rows is None:
+    if page_fetcher is not None:
+        rows_all: List[Any] = []
+        nk = ""
+        for _ in range(max(1, int(max_pages))):
+            rows, nk_out = page_fetcher(code, token, nk)
+            if rows is None:
+                return None
+            rows_all.extend(rows)
+            oldest = min(
+                (str(r.get("cntr_tm") or "")[:8] for r in rows if isinstance(r, dict)),
+                default="",
+            )
+            nk = str(nk_out or "").strip()
+            if not rows or not nk or (oldest and oldest < since.replace("-", "")):
+                break
+        days = set(target_days(since, until))
+        return _aggregate_regular_daily(_rows_to_m15_frame(rows_all), days)
+
+    try:
+        from core.kiwoom_daily_bars import fetch_kiwoom_regular_daily_ohlcv_dataframe
+    except Exception:
+        return None
+    try:
+        raw = fetch_kiwoom_regular_daily_ohlcv_dataframe(
+            code,
+            token,
+            min_date=str(since)[:10],
+            max_date=str(until)[:10],
+            min_request_interval_sec=1.05,
+            page_delay_sec=0.05,
+            max_pages=max(1, int(max_pages)),
+        )
+    except Exception:
+        return None
+    if raw is None or raw.empty:
+        # 구간 내 거래일 없음과 조회 실패를 구분하기 어려워 빈 프레임으로 성공 처리
+        return pd.DataFrame(columns=["date", "open", "high", "low", "close"])
+    try:
+        df = raw.copy()
+        df.columns = [str(c).lower() for c in df.columns]
+        if "time" in df.columns:
+            df["date"] = pd.to_datetime(df["time"], errors="coerce").dt.strftime(
+                "%Y-%m-%d"
+            )
+        elif "datetime" in df.columns:
+            df["date"] = pd.to_datetime(df["datetime"], errors="coerce").dt.strftime(
+                "%Y-%m-%d"
+            )
+        else:
             return None
-        rows_all.extend(rows)
-        oldest = min((str(r.get("cntr_tm") or "")[:8] for r in rows if isinstance(r, dict)), default="")
-        nk = str(nk_out or "").strip()
-        if not rows or not nk or (oldest and oldest < since.replace("-", "")):
-            break
-    days = set(target_days(since, until))
-    return _aggregate_regular_daily(_rows_to_m15_frame(rows_all), days)
+        days = set(target_days(since, until))
+        df = df[df["date"].isin(days)]
+        if df.empty:
+            return pd.DataFrame(columns=["date", "open", "high", "low", "close"])
+        out = df[["date", "open", "high", "low", "close"]].copy()
+        for col in ("open", "high", "low", "close"):
+            out[col] = pd.to_numeric(out[col], errors="coerce")
+        out = out.dropna(subset=["close"])
+        return out.reset_index(drop=True)
+    except Exception:
+        return None
 
 
 def _kw_connect(path: str) -> sqlite3.Connection:
@@ -535,7 +594,10 @@ def ensure_kiwoom_regular(
     progress_every: int = 0,
 ) -> Dict[str, Any]:
     """
-    종목별로 확보 완료일 이후의 정규장 일봉을 키움 15분봉으로 받아 캐시한다.
+    종목별로 확보 완료일 이후의 정규장 일봉을 받아 캐시한다.
+
+    기본 소스: ``ka11081``. ``page_fetcher`` 주입 시 ka10080 집계(테스트용).
+    백그라운드 프리패치에서 호출한다. 레짐 재계산 경로에서는 동기 호출하지 말 것.
 
     Returns:
         ``{"needed": n, "fetched": n, "failed": [code...], "until": YYYY-MM-DD|None}``
@@ -568,10 +630,11 @@ def ensure_kiwoom_regular(
             )
             summary["failed"] = todo
             return summary
-        fetcher = page_fetcher or _default_page_fetcher(data_manager)
+        # page_fetcher 명시 시에만 ka10080 경로. 아니면 ka11081.
+        fetcher = page_fetcher
         if fetcher is None:
-            summary["failed"] = todo
-            return summary
+            # ka11081 사용 — page_fetcher 불필요
+            pass
         floor = max(
             _aftermarket_start(),
             (datetime.now() - timedelta(days=RETENTION_DAYS)).date(),
@@ -583,7 +646,11 @@ def ensure_kiwoom_regular(
             summary["failed"] = todo
             return summary
         t0 = time.time()
-        _log(log, f"[정규장일봉] 키움 15분봉으로 정규장 일봉 확보 시작: {len(todo)}종목 (~{end})")
+        src_label = "ka10080집계" if fetcher is not None else "ka11081"
+        _log(
+            log,
+            f"[정규장일봉] {src_label}로 정규장 일봉 확보 시작: {len(todo)}종목 (~{end})",
+        )
         try:
             for i, code in enumerate(todo, 1):
                 if stop_event is not None and stop_event.is_set():
@@ -591,7 +658,10 @@ def ensure_kiwoom_regular(
                 prev = covered.get(code, "")
                 since = floor
                 if prev:
-                    since = max(floor, (pd.Timestamp(prev) + pd.Timedelta(days=1)).strftime("%Y-%m-%d"))
+                    since = max(
+                        floor,
+                        (pd.Timestamp(prev) + pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
+                    )
                 try:
                     df = fetch_kiwoom_regular_daily(
                         code, since, end, token=tok, page_fetcher=fetcher
@@ -602,14 +672,22 @@ def ensure_kiwoom_regular(
                     summary["failed"].append(code)
                     continue
                 try:
-                    conn.executemany(
-                        f"INSERT OR REPLACE INTO {KIWOOM_TABLE} "
-                        "(code, date, open, high, low, close) VALUES (?, ?, ?, ?, ?, ?)",
-                        [
-                            (code, r.date, float(r.open), float(r.high), float(r.low), float(r.close))
-                            for r in df.itertuples(index=False)
-                        ],
-                    )
+                    if not df.empty:
+                        conn.executemany(
+                            f"INSERT OR REPLACE INTO {KIWOOM_TABLE} "
+                            "(code, date, open, high, low, close) VALUES (?, ?, ?, ?, ?, ?)",
+                            [
+                                (
+                                    code,
+                                    r.date,
+                                    float(r.open),
+                                    float(r.high),
+                                    float(r.low),
+                                    float(r.close),
+                                )
+                                for r in df.itertuples(index=False)
+                            ],
+                        )
                     conn.execute(
                         f"INSERT OR REPLACE INTO {KIWOOM_META_TABLE} (code, covered_to, fetched_at) "
                         "VALUES (?, ?, ?)",
@@ -629,6 +707,12 @@ def ensure_kiwoom_regular(
                 if progress_every and i % int(progress_every) == 0:
                     _log(log, f"[정규장일봉] 진행 {i}/{len(todo)} ({time.time() - t0:.0f}s)")
             _prune_old(conn, path, log)
+            # 프로세스 메모 캐시 무효화 → 다음 overlay 가 새 행을 읽도록
+            global _kw_df, _kw_sig, _kw_checked_at
+            with _lock:
+                _kw_df = None
+                _kw_sig = None
+                _kw_checked_at = 0.0
         finally:
             try:
                 conn.close()
@@ -780,14 +864,12 @@ def apply_regular_session_overlay(
         d_max = str(keys[sel].max())
         path = resolve_db_path(data_manager, db_path)
         use_m15 = str(source or SOURCE_KIWOOM).strip().lower() == SOURCE_M15
-        src_name = "15분봉DB" if use_m15 else "키움15분봉"
+        src_name = "15분봉DB" if use_m15 else "ka11081캐시"
         if use_m15:
             k = _load_m15_regular(path, keys[sel].unique().tolist())
         else:
-            # 사전조회가 끝났으면 메모 확인만 하고 즉시 반환
-            ensure_kiwoom_regular(
-                codes[sel].unique().tolist(), data_manager=data_manager, db_path=path, log=log
-            )
+            # 동기 API 채우기 금지(초당 1회 × 유니버스). 캐시만 읽고,
+            # 부족분은 백그라운드 RegularDailyPrefetcher 가 ka11081 로 채운다.
             k = _load_kiwoom_table(path)
         if k is None or k.empty:
             _warn_once(

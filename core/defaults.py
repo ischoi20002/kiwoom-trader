@@ -45,8 +45,7 @@ DEFAULT_SETTINGS = {
     "prevent_sleep_keep_display": False,
     "prevent_sleep_allow_after_eod": True,
     "next_open_1530_enabled": True,
-    "order_after_close_enabled": True,
-    # 애프터(16:00~19:45) 15분봉을 지표·신호 시계열에 사용: "auto"=order_after_close_enabled 추종, true/false=강제
+    "order_after_close_enabled": False,
     "use_aftermarket_bars": "auto",
     "order_1530_enabled": False,
     "next_open_1945_enabled": True,
@@ -319,7 +318,7 @@ DEFAULT_SETTINGS = {
     "use_vol_surge": True,
     "vol_surge": 1.3,
     "use_osc_min_a": False,
-    "buy_osc_min_a": 0.10,
+    "buy_osc_min_a": 0.1,
     "use_day_chg_min_a": False,
     "buy_day_chg_min_a": 2.0,
     "use_atr_stop_loss_a": True,

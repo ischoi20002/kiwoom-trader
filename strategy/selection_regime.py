@@ -17,7 +17,6 @@ import pandas as pd
 from data_manager.krx_regular_daily import (
     SOURCE_KIWOOM,
     apply_regular_session_overlay,
-    ensure_kiwoom_regular,
     regular_daily_overlay_enabled,
 )
 from strategy.selection_dynamic_score import (
@@ -169,7 +168,9 @@ def _fetch_daily_ohlcv_batch_fdr(
     레짐·전환 게이트용: 유니버스 종목 일봉을 FDR에서 병렬 조회한다.
     ``bars_1d`` DB 동기화 없이도 동작한다.
 
-    ``settings`` 의 애프터 정책이 OFF 면 애프터 시행일 이후를 키움 15분봉 정규장 기준으로 덧씌운다.
+    애프터 정책 OFF 이면 캐시된 정규장 일봉(``ka11081`` 백그라운드 적재)으로
+    고·저·종을 덧씌운다. 유니버스 전체에 ``ka11081`` 을 동기 호출하지 않는다
+    (키움 초당 1회 제한 → 재계산이 수 분~십 분 소요되므로).
     """
     empty = pd.DataFrame(
         columns=["code", "time", "open", "high", "low", "close", "volume"]
@@ -177,6 +178,7 @@ def _fetch_daily_ohlcv_batch_fdr(
     log = logger_callback or (lambda *_a, **_k: None)
     if data_manager is None or not codes:
         return empty
+
     fetch_fn = getattr(data_manager, "fetch_fdr_daily_dataframe", None)
     if not callable(fetch_fn):
         try:
@@ -238,15 +240,7 @@ def _fetch_daily_ohlcv_batch_fdr(
     out = pd.concat(parts, ignore_index=True)
     out = out.sort_values(["code", "time"]).reset_index(drop=True)
     if settings is not None and regular_daily_overlay_enabled(settings):
-        try:
-            ensure_kiwoom_regular(
-                norm_codes, data_manager=data_manager, log=log, progress_every=50
-            )
-        except Exception as ex:
-            try:
-                log(f"⚠️ [Transition] 정규장 일봉(키움) 확보 실패 — 원본 일봉 사용: {ex}")
-            except Exception:
-                pass
+        # 동기 API 채우기 금지 — 캐시에 있는 정규장 값만 덧씌움(백그라운드 프리패치가 채움)
         out = apply_regular_session_overlay(
             out, settings, data_manager=data_manager, source=SOURCE_KIWOOM, log=log
         )
@@ -254,6 +248,11 @@ def _fetch_daily_ohlcv_batch_fdr(
         log(
             f"[Transition] FDR 일봉 {len(out)}행 / "
             f"{out['code'].nunique()}종목 ({fetch_start}~{end_date})"
+            + (
+                " +정규장캐시오버레이"
+                if settings is not None and regular_daily_overlay_enabled(settings)
+                else ""
+            )
         )
     except Exception:
         pass
@@ -1038,7 +1037,8 @@ def resolve_transition_gate_for_live(
     """
     실시간 선정용 transition 레짐·슬롯·차단 플래그.
 
-    FDR 일봉으로 최근 구간을 스코어해 당일 레짐을 판정한다 (``bars_1d`` DB 불필요).
+    FDR 일봉(+ 애프터 OFF 시 정규장 캐시 오버레이)으로 최근 구간을 스코어해
+    당일 레짐을 판정한다 (``bars_1d`` DB 불필요). 유니버스 동기 ``ka11081`` 호출 없음.
 
     백테와 같이 **완료된 거래일** 기준만 사용한다.
     ``as_of`` 가 오늘(또는 미래)이면서 아직 장마감+버퍼 전이면 직전 완료 거래일로 스냅한다.

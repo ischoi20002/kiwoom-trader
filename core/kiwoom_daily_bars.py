@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-키움 REST ``ka10081``(주식일봉차트) 일봉 조회.
+키움 REST 일봉 차트 조회.
 
-- ``trading_data.db`` 를 사용하지 않음(GUI 종목선정용).
-- ``prepare_dynamic_universe`` 가 쓰는 DB 일봉과 별개이나, 증권사 일봉 정의에 맞추기 위한 경로.
+- ``ka10081``: 주식일봉차트 (애프터 포함, 20:00 기준)
+- ``ka11081``: 주식일봉차트정규장 (09:00~15:30 정규장만)
+
+``trading_data.db`` 를 사용하지 않음(GUI 종목선정·레짐용).
+``prepare_dynamic_universe`` 가 쓰는 DB 일봉과 별개이나, 증권사 일봉 정의에 맞추기 위한 경로.
 """
 
 from __future__ import annotations
@@ -23,23 +26,26 @@ except Exception:  # pragma: no cover
     _config = None  # type: ignore
 
 
-# 프로세스 전체에서 ka10081 호출 간격을 강제해 429를 완화합니다.
-_KA10081_RATE_LOCK = threading.Lock()
-_KA10081_LAST_CALL_TS: float = 0.0
+# 프로세스 전체에서 일봉 차트(ka10081/ka11081) 호출 간격을 강제해 429를 완화합니다.
+_DAILY_CHART_RATE_LOCK = threading.Lock()
+_DAILY_CHART_LAST_CALL_TS: float = 0.0
+
+API_ID_DAILY: str = "ka10081"
+API_ID_DAILY_REGULAR: str = "ka11081"
 
 
 def _sleep_for_global_rate_limit(min_interval_sec: float) -> None:
     """전역 최소 간격(min_interval_sec) 충족까지 대기."""
-    global _KA10081_LAST_CALL_TS
+    global _DAILY_CHART_LAST_CALL_TS
     if min_interval_sec <= 0:
         return
     while True:
         wait_sec = 0.0
-        with _KA10081_RATE_LOCK:
+        with _DAILY_CHART_RATE_LOCK:
             now = time.monotonic()
-            elapsed = now - _KA10081_LAST_CALL_TS
+            elapsed = now - _DAILY_CHART_LAST_CALL_TS
             if elapsed >= min_interval_sec:
-                _KA10081_LAST_CALL_TS = now
+                _DAILY_CHART_LAST_CALL_TS = now
                 return
             wait_sec = min_interval_sec - elapsed
         if wait_sec > 0:
@@ -73,6 +79,14 @@ def _extract_chart_list(data: Dict[str, Any]) -> List[Dict[str, Any]]:
     """응답 JSON에서 일봉 행 리스트를 찾는다(키움 스펙 변형 대비)."""
     if not isinstance(data, dict):
         return []
+    # 공식 키 우선: ka10081=stk_dt_pole_chart_qry, ka11081=result_list
+    for preferred in ("result_list", "stk_dt_pole_chart_qry"):
+        try:
+            v = data.get(preferred)
+            if isinstance(v, list) and v and isinstance(v[0], dict):
+                return v
+        except Exception:
+            pass
     best: List[Dict[str, Any]] = []
     fallback_longest: List[Dict[str, Any]] = []
     for _k, v in data.items():
@@ -168,10 +182,11 @@ def fetch_kiwoom_daily_ohlcv_dataframe(
     page_delay_sec: float = 0.28,
     min_request_interval_sec: float = 1.0,
     max_429_retries_per_page: int = 8,
+    api_id: str = API_ID_DAILY,
     logger_callback: Optional[Callable[..., None]] = None,
 ) -> pd.DataFrame:
     """
-    ``ka10081`` 연속조회로 일봉을 모아 ``calculate_technical_indicators`` 호환 DataFrame 반환.
+    키움 일봉 차트 연속조회로 ``calculate_technical_indicators`` 호환 DataFrame 반환.
 
     Parameters
     ----------
@@ -181,6 +196,8 @@ def fetch_kiwoom_daily_ohlcv_dataframe(
         Bearer 액세스 토큰.
     min_date, max_date:
         ``YYYY-MM-DD`` (둘 다 inclusive 로 필터).
+    api_id:
+        ``ka10081``(애프터 포함) 또는 ``ka11081``(정규장).
     """
     nc = str(code or "").strip().zfill(6)
     if len(nc) != 6:
@@ -188,6 +205,11 @@ def fetch_kiwoom_daily_ohlcv_dataframe(
     tok = (token or "").strip()
     if not tok:
         return pd.DataFrame()
+    try:
+        api = str(api_id or API_ID_DAILY).strip() or API_ID_DAILY
+    except Exception:
+        api = API_ID_DAILY
+    tag = "Kiwoom1D-Reg" if api == API_ID_DAILY_REGULAR else "Kiwoom1D"
 
     base_dt = str(max_date or "").strip()[:10].replace("-", "")
     if len(base_dt) != 8:
@@ -217,11 +239,11 @@ def fetch_kiwoom_daily_ohlcv_dataframe(
                     "authorization": f"Bearer {tok}",
                     "cont-yn": "Y" if nk_in else "N",
                     "next-key": nk_in,
-                    "api-id": "ka10081",
+                    "api-id": api,
                 }
                 res = requests.post(url, headers=headers, json=body, timeout=20)
             except requests.RequestException as e:
-                _log_safe(logger_callback, f"⚠️ [Kiwoom1D] {nc} HTTP 오류: {e}")
+                _log_safe(logger_callback, f"⚠️ [{tag}] {nc} HTTP 오류: {e}")
                 res = None
                 break
 
@@ -233,24 +255,30 @@ def fetch_kiwoom_daily_ohlcv_dataframe(
             backoff = min(2.5 * (2 ** (retry_429 - 1)), 30.0)
             _log_safe(
                 logger_callback,
-                f"⚠️ [Kiwoom1D] {nc} HTTP 429 (요청 과다·rate limit) — "
+                f"⚠️ [{tag}] {nc} HTTP 429 (요청 과다·rate limit) — "
                 f"{backoff:.1f}s 후 재시도 ({retry_429}/{max_429_retries_per_page})",
             )
             time.sleep(backoff)
             if retry_429 >= int(max_429_retries_per_page):
-                _log_safe(logger_callback, f"⚠️ [Kiwoom1D] {nc} 429 재시도 초과로 이 종목은 건너뜁니다.")
+                _log_safe(
+                    logger_callback,
+                    f"⚠️ [{tag}] {nc} 429 재시도 초과로 이 종목은 건너뜁니다.",
+                )
                 res = None
                 break
 
         if res is None:
             break
         if res.status_code == 401:
-            _log_safe(logger_callback, f"⚠️ [Kiwoom1D] {nc} 401 Unauthorized — 토큰을 갱신하세요.")
+            _log_safe(
+                logger_callback,
+                f"⚠️ [{tag}] {nc} 401 Unauthorized — 토큰을 갱신하세요.",
+            )
             break
         if res.status_code != 200:
             _log_safe(
                 logger_callback,
-                f"⚠️ [Kiwoom1D] {nc} status={res.status_code} body={str(res.text)[:200]}",
+                f"⚠️ [{tag}] {nc} status={res.status_code} body={str(res.text)[:200]}",
             )
             break
         try:
@@ -263,7 +291,7 @@ def fetch_kiwoom_daily_ohlcv_dataframe(
             rc = 0
         if rc != 0:
             msg = str(data.get("return_msg", "") or "")
-            _log_safe(logger_callback, f"⚠️ [Kiwoom1D] {nc} return_code={rc} {msg}")
+            _log_safe(logger_callback, f"⚠️ [{tag}] {nc} return_code={rc} {msg}")
             break
 
         raw_list = _extract_chart_list(data)
@@ -316,3 +344,32 @@ def fetch_kiwoom_daily_ohlcv_dataframe(
         pass
     df = df.sort_values("time").reset_index(drop=True)
     return df
+
+
+def fetch_kiwoom_regular_daily_ohlcv_dataframe(
+    code: str,
+    token: str,
+    *,
+    min_date: str,
+    max_date: str,
+    upd_stkpc_tp: str = "1",
+    max_pages: int = 30,
+    page_delay_sec: float = 0.28,
+    min_request_interval_sec: float = 1.0,
+    max_429_retries_per_page: int = 8,
+    logger_callback: Optional[Callable[..., None]] = None,
+) -> pd.DataFrame:
+    """``ka11081``(정규장 일봉) 조회 — ``fetch_kiwoom_daily_ohlcv_dataframe`` 래퍼."""
+    return fetch_kiwoom_daily_ohlcv_dataframe(
+        code,
+        token,
+        min_date=min_date,
+        max_date=max_date,
+        upd_stkpc_tp=upd_stkpc_tp,
+        max_pages=max_pages,
+        page_delay_sec=page_delay_sec,
+        min_request_interval_sec=min_request_interval_sec,
+        max_429_retries_per_page=max_429_retries_per_page,
+        api_id=API_ID_DAILY_REGULAR,
+        logger_callback=logger_callback,
+    )
